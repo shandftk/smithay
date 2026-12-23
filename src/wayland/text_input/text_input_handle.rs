@@ -14,13 +14,21 @@ use crate::wayland::input_method::InputMethodHandle;
 
 use super::TextInputManagerState;
 
-#[derive(Default)]
+struct ImeContentFilter(Arc<dyn Fn(u32, u32) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for ImeContentFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ImeContentFilter(..)")
+    }
+}
+
+#[derive(Default, Debug)]
 pub(crate) struct TextInput {
     instances: Vec<Instance>,
     focus: Option<WlSurface>,
     active_text_input_id: Option<ObjectId>,
     /// Qichi fork: compositor-side content-type gate for sensitive input.
-    ime_content_filter: Option<Arc<dyn Fn(u32, u32) -> bool + Send + Sync>>,
+    ime_content_filter: Option<ImeContentFilter>,
 }
 
 impl TextInput {
@@ -114,7 +122,7 @@ impl TextInputHandle {
     where
         F: Fn(u32, u32) -> bool + Send + Sync + 'static,
     {
-        self.inner.lock().unwrap().ime_content_filter = Some(Arc::new(filter));
+        self.inner.lock().unwrap().ime_content_filter = Some(ImeContentFilter(Arc::new(filter)));
     }
 
     /// Send `leave` on the text-input instance for the currently focused
@@ -285,7 +293,7 @@ where
                         guard
                             .ime_content_filter
                             .as_ref()
-                            .map(|filter| !filter(hint, purpose))
+                            .map(|filter| !(filter.0)(hint.bits(), u32::from(purpose)))
                             .unwrap_or(false)
                     })
                     .unwrap_or(false);
