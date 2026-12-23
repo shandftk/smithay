@@ -14,11 +14,13 @@ use crate::wayland::input_method::InputMethodHandle;
 
 use super::TextInputManagerState;
 
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub(crate) struct TextInput {
     instances: Vec<Instance>,
     focus: Option<WlSurface>,
     active_text_input_id: Option<ObjectId>,
+    /// Qichi fork: compositor-side content-type gate for sensitive input.
+    ime_content_filter: Option<Arc<dyn Fn(u32, u32) -> bool + Send + Sync>>,
 }
 
 impl TextInput {
@@ -102,6 +104,17 @@ impl TextInputHandle {
     /// This doesn't send any 'enter' or 'leave' events.
     pub fn set_focus(&self, surface: Option<WlSurface>) {
         self.inner.lock().unwrap().focus = surface;
+    }
+
+    /// Qichi fork: install a compositor-side gate over text-input content
+    /// types. Returning `false` keeps the field local to the client: enable /
+    /// commit state is not forwarded to the input method and any active IME is
+    /// deactivated. Used to hard-bypass password/PIN/sensitive fields.
+    pub fn set_ime_content_filter<F>(&self, filter: F)
+    where
+        F: Fn(u32, u32) -> bool + Send + Sync + 'static,
+    {
+        self.inner.lock().unwrap().ime_content_filter = Some(Arc::new(filter));
     }
 
     /// Send `leave` on the text-input instance for the currently focused
@@ -261,6 +274,28 @@ where
             zwp_text_input_v3::Request::Commit => {
                 let mut new_state = mem::take(pending_state);
                 let _ = pending_state;
+
+                // Qichi fork: hard-bypass sensitive fields at the compositor.
+                // A blocked commit does not reach the input method at all; any
+                // previously active IME is deactivated and this text-input is
+                // no longer treated as active.
+                let ime_blocked = new_state
+                    .content_type
+                    .map(|(hint, purpose)| {
+                        guard
+                            .ime_content_filter
+                            .as_ref()
+                            .map(|filter| !filter(hint, purpose))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if ime_blocked {
+                    guard.active_text_input_id = None;
+                    drop(guard);
+                    data.input_method_handle.deactivate_input_method(state);
+                    return;
+                }
+
                 let active_text_input_id = &mut guard.active_text_input_id;
 
                 if active_text_input_id.is_some() && *active_text_input_id != Some(resource.id()) {
